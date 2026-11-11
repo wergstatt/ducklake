@@ -113,13 +113,16 @@ vector<string> DuckLakeMetadataManager::SystemColumnNames() const {
 	return GetMetadataProfile().system_column_names;
 }
 
-bool DuckLakeMetadataManager::IsRetryableCommitError(const string &message) const {
-	auto rule = GetMetadataProfile().FindCommitErrorRule(message);
-	return rule && rule->retryable;
+bool DuckLakeMetadataManager::IsRetryableCommitError(const ErrorData &error, bool can_retry) const {
+	auto rule = GetMetadataProfile().FindCommitErrorRule(error.RawMessage());
+	if (rule && rule->retryable) {
+		return true;
+	}
+	return can_retry && DuckLakeTransaction::RetryOnError(error.RawMessage());
 }
 
-bool DuckLakeMetadataManager::IsCatalogRejection(const string &message) const {
-	return GetMetadataProfile().FindCommitErrorRule(message);
+bool DuckLakeMetadataManager::IsCatalogRejection(const ErrorData &error) const {
+	return GetMetadataProfile().FindCommitErrorRule(error.RawMessage());
 }
 
 string DuckLakeMetadataManager::CommitErrorHint(const string &message) const {

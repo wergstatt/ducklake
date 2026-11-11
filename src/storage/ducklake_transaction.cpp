@@ -1720,25 +1720,24 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 			result = metadata_manager->Execute(snapshot, lock);
 			// the update of the version row fails after another commit updated it, or under READ COMMITTED waits
 			// for that commit and then sees its options
-			option_lock_failed = result->HasError() || ConfigOptionsWrittenByOthers();
+			bool lock_conflict =
+			    result->HasError() && metadata_manager->IsRetryableCommitError(result->GetErrorObject(), false);
+			option_lock_failed = lock_conflict || (!result->HasError() && ConfigOptionsWrittenByOthers());
 			if (option_lock_failed && !result->HasError()) {
 				throw TransactionException("Another transaction wrote options that this transaction changed");
 			}
 		}
 		return result;
 	};
-	context.is_retryable_metadata_error = [&](const string &message) {
-		return option_lock_failed || metadata_manager->IsRetryableCommitError(message);
+	context.is_retryable_commit_error = [&](const ErrorData &error, bool can_retry) {
+		return option_lock_failed || metadata_manager->IsRetryableCommitError(error, can_retry);
 	};
-	context.is_catalog_rejection = [&](const string &message) {
-		return metadata_manager->IsCatalogRejection(message);
+	context.is_catalog_rejection = [&](const ErrorData &error) {
+		return metadata_manager->IsCatalogRejection(error);
 	};
 	// a retry rolls back what the statements wrote to the metadata
 	context.skip_retry = [&]() {
 		return option_lock_failed && metadata_written;
-	};
-	context.commit_error_without_query = [&](const string &message) {
-		return metadata_manager->CommitErrorWithoutQuery(message);
 	};
 	context.commit_error_hint = [&](const string &message) {
 		if (context.skip_retry()) {
@@ -1754,7 +1753,24 @@ void DuckLakeTransaction::RunCommitLoop(DuckLakeSnapshot transaction_snapshot,
 		}
 	};
 	context.commit_connection = [&]() {
-		connection->Commit();
+		auto internal_state = connection->context->registered_state->Get<DuckLakeInternalConnectionState>(
+		    DuckLakeInternalConnectionState::KEY);
+		if (internal_state) {
+			internal_state->ClearLastRollbackError();
+		}
+		try {
+			connection->Commit();
+		} catch (std::exception &ex) {
+			if (internal_state) {
+				auto rollback_error = internal_state->TakeLastRollbackError();
+				ErrorData thrown(ex);
+				bool has_rollback_extra_info = rollback_error.HasError() && !rollback_error.ExtraInfo().empty();
+				if (thrown.ExtraInfo().empty() && has_rollback_extra_info) {
+					throw Exception(rollback_error.ExtraInfo(), thrown.Type(), thrown.RawMessage());
+				}
+			}
+			throw;
+		}
 	};
 	context.report_commit_outcome = [&](DuckLakeCommitOutcome reported) {
 		ReportCommitOutcome(reported);

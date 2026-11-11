@@ -50,10 +50,30 @@ class DuckLakeSchemaPinState;
 class DuckLakeFieldId;
 class DuckLakeTransactionState;
 
-//! Marks connections DuckLake opens internally
+//! Marks connections DuckLake opens internally and preserves the error of a failed metadata COMMIT
 class DuckLakeInternalConnectionState : public ClientContextState {
 public:
 	static constexpr const char *KEY = "ducklake_internal_connection";
+
+	void TransactionRollback(MetaTransaction &transaction, ClientContext &context,
+	                         optional_ptr<ErrorData> error) override {
+		if (error && error->HasError()) {
+			last_rollback_error = *error;
+		}
+	}
+
+	void ClearLastRollbackError() {
+		last_rollback_error = ErrorData();
+	}
+
+	ErrorData TakeLastRollbackError() {
+		auto result = std::move(last_rollback_error);
+		last_rollback_error = ErrorData();
+		return result;
+	}
+
+private:
+	ErrorData last_rollback_error;
 };
 
 struct FlushedInlinedTableInfo {

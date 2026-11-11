@@ -50,17 +50,14 @@ struct DuckLakeCommitContext {
 	};
 	//! Executes the batched snapshot/changes SQL against the metadata DB.
 	std::function<unique_ptr<QueryResult>(DuckLakeSnapshot, string &)> execute_commit_batch;
-	//! Classifies metadata-catalog errors that are safe to retry.
-	std::function<bool(const string &)> is_retryable_metadata_error = [](const string &) {
-		return false;
+	//! Classifies commit errors that are safe to retry.
+	std::function<bool(const ErrorData &, bool)> is_retryable_commit_error = [](const ErrorData &error,
+	                                                                            bool can_retry) {
+		return can_retry && DuckLakeTransaction::RetryOnError(error.RawMessage());
 	};
 	//! Whether the catalog rejected the commit with the error: it rolled back, so nothing was published.
-	std::function<bool(const string &)> is_catalog_rejection = [](const string &) {
+	std::function<bool(const ErrorData &)> is_catalog_rejection = [](const ErrorData &) {
 		return false;
-	};
-	//! The commit error without the failed query text that it repeats.
-	std::function<string(const string &)> commit_error_without_query = [](const string &message) {
-		return message;
 	};
 	//! Advice for a commit error that is not retried.
 	std::function<string(const string &)> commit_error_hint = [](const string &) {

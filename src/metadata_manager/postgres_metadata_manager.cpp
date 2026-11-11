@@ -357,48 +357,59 @@ string PostgresMetadataManager::GetColumnTypeInternal(const LogicalType &column_
 	}
 }
 
-optional_idx PostgresMetadataManager::BatchServerErrorStart(const string &message) const {
-	// the older scanner embeds the batch, which can contain any text, so its envelope is matched first by size
-	const string failed_batch = "Failed to execute query \"";
-	auto batch_start = message.find(failed_batch);
-	if (batch_start != string::npos) {
-		auto batch_end = batch_start + failed_batch.size() + executed_query_size;
-		if (batch_end + 3 <= message.size() && message.compare(batch_end, 3, "\": ") == 0) {
-			return batch_end;
-		}
+static bool TryGetPostgresSqlState(const ErrorData &error, string &sqlstate) {
+	auto &extra_info = error.ExtraInfo();
+	auto entry = extra_info.find("sqlstate");
+	if (entry == extra_info.end() || entry->second.size() != 5) {
+		return false;
 	}
-	// the newer scanner omits the batch, so the server error follows the fixed prefix
-	const string failed_query = "Failed to execute query: ";
-	auto query_start = message.find(failed_query);
-	if (query_start != string::npos) {
-		return query_start + failed_query.size();
-	}
-	return optional_idx();
+	sqlstate = entry->second;
+	return true;
 }
 
-string PostgresMetadataManager::CommitErrorWithoutQuery(const string &message) const {
-	auto server_error_start = BatchServerErrorStart(message);
-	return server_error_start.IsValid() ? message.substr(server_error_start.GetIndex()) : message;
+static bool IsProvenPostgresRejectionSqlState(const string &sqlstate) {
+	// Strict allowlist of SQLSTATEs Postgres only emits when it aborted before commit.
+	// Connection/shutdown/crash/IO/internal/unknown codes (08*, 40003, 57P*, 58*, XX*) return false.
+	auto cls = sqlstate.substr(0, 2);
+	bool is_sql_error_class = cls == "22" || cls == "23" || cls == "25" || cls == "42" || cls == "44" || cls == "53" ||
+	                          cls == "54" || cls == "55" || cls == "P0";
+	if (is_sql_error_class) {
+		return true;
+	}
+	return sqlstate == "40001" || sqlstate == "40002" || sqlstate == "40P01" || sqlstate == "57014";
 }
 
-bool PostgresMetadataManager::IsRetryableCommitError(const string &message) const {
-	auto batch_server_error_start = BatchServerErrorStart(message);
-	// for another failed query, the server error is guessed to follow the last quote and colon
-	auto server_error_start =
-	    batch_server_error_start.IsValid() ? batch_server_error_start.GetIndex() : message.rfind("\": ");
-	auto server_error = server_error_start == string::npos ? message : message.substr(server_error_start);
+static bool HasMetadataPrimaryKeyConflict(const string &message) {
 	// constraint names are not translated, so a conflict on a metadata primary key is found in any language
-	for (auto end = server_error.find("_pkey"); end != string::npos; end = server_error.find("_pkey", end + 1)) {
+	for (auto end = message.find("_pkey"); end != string::npos; end = message.find("_pkey", end + 1)) {
 		auto start = end;
-		while (start > 0 &&
-		       (StringUtil::CharacterIsAlphaNumeric(server_error[start - 1]) || server_error[start - 1] == '_')) {
+		while (start > 0 && (StringUtil::CharacterIsAlphaNumeric(message[start - 1]) || message[start - 1] == '_')) {
 			start--;
 		}
-		if (StringUtil::StartsWith(server_error.substr(start, end - start), "ducklake_")) {
+		if (StringUtil::StartsWith(message.substr(start, end - start), "ducklake_")) {
 			return true;
 		}
 	}
 	return false;
+}
+
+bool PostgresMetadataManager::IsRetryableCommitError(const ErrorData &error, bool) const {
+	string sqlstate;
+	if (TryGetPostgresSqlState(error, sqlstate)) {
+		if (sqlstate == "40001" || sqlstate == "40P01") {
+			return true;
+		}
+		return sqlstate == "23505" && HasMetadataPrimaryKeyConflict(error.RawMessage());
+	}
+	return HasMetadataPrimaryKeyConflict(error.RawMessage());
+}
+
+bool PostgresMetadataManager::IsCatalogRejection(const ErrorData &error) const {
+	string sqlstate;
+	if (!TryGetPostgresSqlState(error, sqlstate)) {
+		return false;
+	}
+	return IsProvenPostgresRejectionSqlState(sqlstate);
 }
 
 unordered_set<string> PostgresMetadataManager::ListInlinedDeletionTables() {
@@ -510,9 +521,6 @@ unique_ptr<QueryResult> PostgresMetadataManager::Execute(DuckLakeSnapshot snapsh
 	auto catalog_literal = SQLString::ToString(ducklake_catalog.MetadataDatabaseName().GetIdentifierName());
 	// casts of float bounds to text keep their exact value
 	query = "SET LOCAL extra_float_digits = 3;" + query;
-	// the scanner drops trailing semicolons before it repeats the query in an error
-	StringUtil::RTrim(query, "; \t\n\v\f\r");
-	executed_query_size = query.size();
 	return transaction.ExecuteRaw(
 	    StringUtil::Format("CALL postgres_execute(%s, %s, prepare=FALSE)", catalog_literal, SQLString(query)));
 }

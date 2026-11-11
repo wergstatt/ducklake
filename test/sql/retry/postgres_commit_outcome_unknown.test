@@ -1,0 +1,185 @@
+# name: test/sql/retry/postgres_commit_outcome_unknown.test
+# description: classify Postgres COMMIT failures by SQLSTATE so unknown outcomes keep files without retrying and rejections clean up
+# group: [retry]
+
+require ducklake
+
+require parquet
+
+require postgres_scanner
+
+require-env DUCKLAKE_CONNECTION postgres:dbname=ducklakedb
+
+test-env DATA_PATH {TEST_DIR}
+
+statement ok
+ATTACH '{DUCKLAKE_CONNECTION}' AS pg
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA IF EXISTS commit_outcome_unknown CASCADE')
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS dl
+(DATA_PATH '{DATA_PATH}/commit_outcome_unknown', METADATA_SCHEMA 'commit_outcome_unknown', DATA_INLINING_ROW_LIMIT 0)
+
+statement ok
+CREATE TABLE dl.t (i INTEGER)
+
+statement ok
+SET ducklake_max_retry_count = 3
+
+# 1. Server terminates backend during COMMIT (SQLSTATE 57P01): outcome is unknown, keep file and do not retry
+statement ok
+CALL postgres_execute('pg', 'CREATE FUNCTION commit_outcome_unknown.lose_connection() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL; END $$')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE CONSTRAINT TRIGGER lose_connection AFTER INSERT
+ON commit_outcome_unknown.ducklake_snapshot DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION commit_outcome_unknown.lose_connection()')
+
+statement error
+INSERT INTO dl.t VALUES (1)
+----
+The commit may have taken effect, so the files it wrote are kept
+
+query I
+SELECT count(*) FROM glob('{DATA_PATH}/commit_outcome_unknown/**/*.parquet')
+----
+1
+
+# the commit did not take effect, so the file is an orphan
+statement ok
+CALL ducklake_delete_orphaned_files('dl', cleanup_all => true)
+
+query I
+SELECT count(*) FROM glob('{DATA_PATH}/commit_outcome_unknown/**/*.parquet')
+----
+0
+
+# 2. Ambiguous SQLSTATE 08007 (transaction_resolution_unknown) with "conflict" text: must not retry and must keep file
+statement ok
+CALL postgres_execute('pg', 'DROP TRIGGER lose_connection ON commit_outcome_unknown.ducklake_snapshot')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE FUNCTION commit_outcome_unknown.unknown_conflict() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION ''conflict during commit'' USING ERRCODE = ''08007''; END $$')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE CONSTRAINT TRIGGER unknown_conflict AFTER INSERT
+ON commit_outcome_unknown.ducklake_snapshot DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION commit_outcome_unknown.unknown_conflict()')
+
+statement error
+INSERT INTO dl.t VALUES (2)
+----
+The commit may have taken effect, so the files it wrote are kept
+
+query I
+SELECT count(*) FROM glob('{DATA_PATH}/commit_outcome_unknown/**/*.parquet')
+----
+1
+
+statement ok
+CALL ducklake_delete_orphaned_files('dl', cleanup_all => true)
+
+query I
+SELECT count(*) FROM glob('{DATA_PATH}/commit_outcome_unknown/**/*.parquet')
+----
+0
+
+# 3. Server rejects COMMIT with PL/pgSQL RAISE EXCEPTION (SQLSTATE P0001): rolled back, file is cleaned up
+statement ok
+CALL postgres_execute('pg', 'DROP TRIGGER unknown_conflict ON commit_outcome_unknown.ducklake_snapshot')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE FUNCTION commit_outcome_unknown.fail_commit() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION ''commit refused''; END $$')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE CONSTRAINT TRIGGER fail_commit AFTER INSERT
+ON commit_outcome_unknown.ducklake_snapshot DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION commit_outcome_unknown.fail_commit()')
+
+statement error
+INSERT INTO dl.t VALUES (3)
+----
+commit refused
+
+query I
+SELECT count(*) FROM glob('{DATA_PATH}/commit_outcome_unknown/**/*.parquet')
+----
+0
+
+# 4. Server rejects COMMIT with data exception (SQLSTATE 22012): rolled back, file is cleaned up
+statement ok
+CALL postgres_execute('pg', 'DROP TRIGGER fail_commit ON commit_outcome_unknown.ducklake_snapshot')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE FUNCTION commit_outcome_unknown.div_zero() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN PERFORM 1 / 0; RETURN NULL; END $$')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE CONSTRAINT TRIGGER div_zero AFTER INSERT
+ON commit_outcome_unknown.ducklake_snapshot DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION commit_outcome_unknown.div_zero()')
+
+statement error
+INSERT INTO dl.t VALUES (4)
+----
+division by zero
+
+query I
+SELECT count(*) FROM glob('{DATA_PATH}/commit_outcome_unknown/**/*.parquet')
+----
+0
+
+# 5. Server rejects COMMIT with serialization_failure (SQLSTATE 40001) and non-English text: retried, then cleaned up
+statement ok
+CALL postgres_execute('pg', 'DROP TRIGGER div_zero ON commit_outcome_unknown.ducklake_snapshot')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE FUNCTION commit_outcome_unknown.serialization_fail() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION ''transaktion fehlgeschlagen'' USING ERRCODE = ''40001''; END $$')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE CONSTRAINT TRIGGER serialization_fail AFTER INSERT
+ON commit_outcome_unknown.ducklake_snapshot DEFERRABLE INITIALLY DEFERRED
+FOR EACH ROW EXECUTE FUNCTION commit_outcome_unknown.serialization_fail()')
+
+statement ok
+SET ducklake_max_retry_count = 1
+
+statement error
+INSERT INTO dl.t VALUES (5)
+----
+Exceeded the maximum retry count of 1
+
+query I
+SELECT count(*) FROM glob('{DATA_PATH}/commit_outcome_unknown/**/*.parquet')
+----
+0
+
+# 6. Option-lock UPDATE failing with a non-concurrency SQLSTATE (42501) is not retried as an option conflict
+statement ok
+CALL postgres_execute('pg', 'CREATE FUNCTION commit_outcome_unknown.deny_option_lock() RETURNS trigger
+LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION ''option update denied'' USING ERRCODE = ''42501''; END $$')
+
+statement ok
+CALL postgres_execute('pg', 'CREATE TRIGGER deny_option_lock BEFORE UPDATE
+ON commit_outcome_unknown.ducklake_metadata
+FOR EACH ROW EXECUTE FUNCTION commit_outcome_unknown.deny_option_lock()')
+
+statement ok
+SET ducklake_max_retry_count = 2
+
+statement error
+CALL dl.set_option('target_file_size', '10MB')
+----
+<REGEX>:.*DuckLake transaction\.\nFailed to flush changes into DuckLake[\s\S]*option update denied[\s\S]*
+
+statement ok
+DETACH dl
+
+statement ok
+CALL postgres_execute('pg', 'DROP SCHEMA commit_outcome_unknown CASCADE')
