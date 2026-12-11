@@ -3374,9 +3374,11 @@ string DuckLakeMetadataManager::GenerateFilterTreeCondition(const DuckLakeFilter
 		return GenerateColumnFilterCondition(*node.column_filter, result, complete);
 	}
 	const bool is_or = node.type == DuckLakeFilterNodeType::CONJUNCTION_OR;
+	FilterSQLResult branch_result;
+	auto &target = is_or ? branch_result : result;
 	string condition;
 	for (const auto &child : node.children) {
-		auto child_condition = GenerateFilterTreeCondition(*child, result, child->type == node.type);
+		auto child_condition = GenerateFilterTreeCondition(*child, target, child->type == node.type);
 		if (child_condition.empty()) {
 			// a branch we cannot express prunes nothing, so the whole disjunction prunes nothing
 			if (is_or) {
@@ -3391,6 +3393,11 @@ string DuckLakeMetadataManager::GenerateFilterTreeCondition(const DuckLakeFilter
 	}
 	if (condition.empty()) {
 		return string();
+	}
+	if (is_or) {
+		for (const auto &entry : branch_result.required_ctes) {
+			AddCTERequirement(result.required_ctes, entry.first, entry.second.referenced_stats);
+		}
 	}
 	return splice_into_parent ? condition : "(" + condition + ")";
 }
