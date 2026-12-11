@@ -104,7 +104,15 @@ static bool CanCastPostgresTemporalValue(const Value &value, const LogicalType &
 	if (!HasFourDigitDatePrefix(string_value)) {
 		return false;
 	}
-	return type.id() != LogicalTypeId::DATE || string_value.size() == 10;
+	if (string_value.size() == 10) {
+		return true;
+	}
+	if (type.id() == LogicalTypeId::DATE) {
+		return false;
+	}
+	bool has_time_suffix =
+	    string_value.size() >= 12 && string_value[10] == ' ' && StringUtil::CharacterIsDigit(string_value[11]);
+	return has_time_suffix;
 }
 
 string PostgresMetadataManager::CastValueToTarget(const Value &value, const LogicalType &type) {

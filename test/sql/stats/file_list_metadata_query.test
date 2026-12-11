@@ -251,3 +251,272 @@ SELECT CASE WHEN (SELECT catalog_type FROM settings()) = 'postgres' THEN
     ELSE true END
 ----
 true
+
+statement ok
+CALL disable_logging()
+
+# Temporal stats bounds cover Gregorian leap years, infinities, pre-1970 nanoseconds, midnight TIME/TIME_NS,
+# five-digit years, and BC filter literals without pushing out-of-range BC constants to PostgreSQL.
+statement ok
+CREATE TABLE temporal_bounds(
+  id INTEGER,
+  d DATE,
+  ts TIMESTAMP,
+  tss TIMESTAMP_S,
+  tsms TIMESTAMP_MS,
+  tz TIMESTAMPTZ,
+  tm TIME,
+  tns TIME_NS,
+  tsns TIMESTAMP_NS
+)
+
+statement ok
+INSERT INTO temporal_bounds VALUES (
+  1,
+  DATE '5000-01-01 (BC)',
+  TIMESTAMP '5000-01-01 (BC) 00:00:00',
+  TIMESTAMP_S '5000-01-01 (BC) 00:00:00',
+  TIMESTAMP_MS '5000-01-01 (BC) 00:00:00',
+  TIMESTAMPTZ '5000-01-01 (BC) 00:00:00+00',
+  TIME '00:00:00',
+  TIME_NS '00:00:00',
+  TIMESTAMP_NS '1969-12-31 23:59:59.123456789'
+)
+
+statement ok
+INSERT INTO temporal_bounds VALUES (
+  2,
+  DATE '1900-02-28',
+  TIMESTAMP '1900-02-28 08:15:30',
+  TIMESTAMP_S '1900-02-28 08:15:30',
+  TIMESTAMP_MS '1900-02-28 08:15:30.125',
+  TIMESTAMPTZ '1900-02-28 08:15:30+00',
+  TIME '00:00:00.000001',
+  TIME_NS '00:00:00.000000001',
+  TIMESTAMP_NS '1969-12-31 23:59:59.999999999'
+)
+
+statement ok
+INSERT INTO temporal_bounds VALUES (
+  3,
+  DATE '1900-04-30',
+  TIMESTAMP '1900-04-30 12:00:00',
+  TIMESTAMP_S '1900-04-30 12:00:00',
+  TIMESTAMP_MS '1900-04-30 12:00:00.500',
+  TIMESTAMPTZ '1900-04-30 12:00:00+00',
+  TIME '12:00:00',
+  TIME_NS '12:00:00.500000500',
+  TIMESTAMP_NS '1975-04-30 06:00:00.123456789'
+)
+
+statement ok
+INSERT INTO temporal_bounds VALUES (
+  4,
+  DATE '2000-02-29',
+  TIMESTAMP '2000-02-29 23:59:59.123456',
+  TIMESTAMP_S '2000-02-29 23:59:59',
+  TIMESTAMP_MS '2000-02-29 23:59:59.123',
+  TIMESTAMPTZ '2000-02-29 23:59:59.123456+00',
+  TIME '18:00:00',
+  TIME_NS '18:00:00.123456789',
+  TIMESTAMP_NS '2000-02-29 12:00:00.000000500'
+)
+
+statement ok
+INSERT INTO temporal_bounds VALUES (
+  5,
+  DATE '2023-02-28',
+  TIMESTAMP '2023-02-28 17:45:00',
+  TIMESTAMP_S '2023-02-28 17:45:00',
+  TIMESTAMP_MS '2023-02-28 17:45:00.750',
+  TIMESTAMPTZ '2023-02-28 17:45:00+00',
+  TIME '23:59:59.999999',
+  TIME_NS '23:59:59.999999999',
+  TIMESTAMP_NS '2023-02-28 17:45:00.750000900'
+)
+
+statement ok
+INSERT INTO temporal_bounds VALUES (
+  6,
+  DATE '2024-02-29',
+  TIMESTAMP '2024-02-29 14:30:00',
+  TIMESTAMP_S '2024-02-29 14:30:00',
+  TIMESTAMP_MS '2024-02-29 14:30:00.250',
+  TIMESTAMPTZ '2024-02-29 14:30:00+00',
+  TIME '24:00:00',
+  TIME_NS '24:00:00',
+  TIMESTAMP_NS '2024-02-29 14:30:00.555666777'
+)
+
+statement ok
+INSERT INTO temporal_bounds VALUES (
+  7,
+  DATE '2024-12-31',
+  TIMESTAMP '2024-12-31 23:59:59',
+  TIMESTAMP_S '2024-12-31 23:59:59',
+  TIMESTAMP_MS '2024-12-31 23:59:59.999',
+  TIMESTAMPTZ '2024-12-31 23:59:59+00',
+  TIME '06:30:00',
+  TIME_NS '06:30:00.000000999',
+  TIMESTAMP_NS '2024-12-31 23:59:58.999999999'
+)
+
+statement ok
+INSERT INTO temporal_bounds VALUES (
+  8,
+  DATE '10000-01-01',
+  TIMESTAMP '10000-01-01 00:00:00',
+  TIMESTAMP_S '10000-01-01 00:00:00',
+  TIMESTAMP_MS '10000-01-01 00:00:00',
+  TIMESTAMPTZ '10000-01-01 00:00:00+00',
+  TIME '09:00:00',
+  TIME_NS '09:00:00.000000001',
+  TIMESTAMP_NS '2262-04-11 23:47:16.854775806'
+)
+
+statement ok
+INSERT INTO temporal_bounds VALUES (
+  9,
+  DATE '-infinity',
+  TIMESTAMP '-infinity',
+  TIMESTAMP_S '-infinity',
+  TIMESTAMP_MS '-infinity',
+  TIMESTAMPTZ '-infinity',
+  TIME '03:00:00',
+  TIME_NS '03:00:00.000000100',
+  TIMESTAMP_NS '-infinity'
+)
+
+statement ok
+INSERT INTO temporal_bounds VALUES (
+  10,
+  DATE 'infinity',
+  TIMESTAMP 'infinity',
+  TIMESTAMP_S 'infinity',
+  TIMESTAMP_MS 'infinity',
+  TIMESTAMPTZ 'infinity',
+  TIME '21:00:00',
+  TIME_NS '21:00:00.000000900',
+  TIMESTAMP_NS 'infinity'
+)
+
+query I
+SELECT id FROM temporal_bounds WHERE d = DATE '5000-01-01 (BC)' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM temporal_bounds WHERE ts = TIMESTAMP '5000-01-01 (BC) 00:00:00' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM temporal_bounds WHERE tss = TIMESTAMP_S '5000-01-01 (BC) 00:00:00' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM temporal_bounds WHERE tsms = TIMESTAMP_MS '5000-01-01 (BC) 00:00:00' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM temporal_bounds WHERE tz = TIMESTAMPTZ '5000-01-01 (BC) 00:00:00+00' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM temporal_bounds WHERE ts > TIMESTAMP '5000-01-01 (BC) 00:00:00' AND d < DATE '1900-04-01' ORDER BY id
+----
+2
+
+query I
+SELECT id FROM temporal_bounds WHERE d >= DATE '10000-01-01' ORDER BY id
+----
+8
+10
+
+query I
+SELECT id FROM temporal_bounds WHERE ts >= TIMESTAMP '10000-01-01 00:00:00' ORDER BY id
+----
+8
+10
+
+query I
+SELECT id FROM temporal_bounds WHERE d = DATE '2024-02-29' ORDER BY id
+----
+6
+
+query I
+SELECT id FROM temporal_bounds WHERE ts BETWEEN TIMESTAMP '2000-02-29 00:00:00' AND TIMESTAMP '2024-02-29 23:59:59' ORDER BY id
+----
+4
+5
+6
+
+query I
+SELECT id FROM temporal_bounds WHERE tss = TIMESTAMP_S '2000-02-29 23:59:59' ORDER BY id
+----
+4
+
+query I
+SELECT id FROM temporal_bounds WHERE tsms = TIMESTAMP_MS '2024-02-29 14:30:00.250' ORDER BY id
+----
+6
+
+query I
+SELECT id FROM temporal_bounds WHERE tz = TIMESTAMPTZ '2024-02-29 14:30:00+00' ORDER BY id
+----
+6
+
+query I
+SELECT id FROM temporal_bounds WHERE d = DATE 'infinity' ORDER BY id
+----
+10
+
+query I
+SELECT id FROM temporal_bounds WHERE d = DATE '-infinity' ORDER BY id
+----
+9
+
+query I
+SELECT id FROM temporal_bounds WHERE tsns = TIMESTAMP_NS '1969-12-31 23:59:59.123456789' ORDER BY id
+----
+1
+
+query I
+SELECT id FROM temporal_bounds WHERE tsns > TIMESTAMP_NS '1969-12-31 23:59:59.123456788' AND tsns < TIMESTAMP_NS '1970-01-01 00:00:00' ORDER BY id
+----
+1
+2
+
+query I
+SELECT id FROM temporal_bounds WHERE tsns = TIMESTAMP_NS 'infinity' ORDER BY id
+----
+10
+
+query I
+SELECT id FROM temporal_bounds WHERE tm = TIME '24:00:00' ORDER BY id
+----
+6
+
+query I
+SELECT id FROM temporal_bounds WHERE tm > TIME '23:59:59' AND tm < TIME '24:00:00' ORDER BY id
+----
+5
+
+query I
+SELECT id FROM temporal_bounds WHERE tns = TIME_NS '23:59:59.999999999' ORDER BY id
+----
+5
+
+query I
+SELECT id FROM temporal_bounds WHERE tns = TIME_NS '24:00:00' ORDER BY id
+----
+6
+
+query I
+SELECT id FROM temporal_bounds WHERE tns < TIME_NS '00:00:00.000000002' ORDER BY id
+----
+1
+2
